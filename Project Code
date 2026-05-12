@@ -1,0 +1,355 @@
+"""
+Superinvestor Portfolio Extractor
+=================================
+Extracts top holdings from superinvestor portfolios via:
+  - Dataroma (Warren Buffett, Bill Ackman, Seth Klarman, etc.)
+  - ARK Invest (Cathie Wood's ETFs)
+
+Requirements:
+    pip install requests beautifulsoup4 pandas lxml
+
+Usage:
+    python superinvestor_extractor.py
+"""
+
+import requests
+import pandas as pd
+from bs4 import BeautifulSoup
+from datetime import datetime
+import time
+import json
+import os
+import csv
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    )
+}
+
+# Dataroma manager codes — add/remove as needed
+# Full list at: https://www.dataroma.com/m/managers.php
+DATAROMA_PORTFOLIOS = {
+    "brk":  "Warren Buffett (Berkshire Hathaway)",
+    "psc":  "Bill Ackman (Pershing Square)",
+    "baupost": "Seth Klarman (Baupost Group)",
+    # "gg":   "Bill Gates (Gates Foundation)",
+    # "ic":   "David Tepper (Appaloosa)",
+    # "LMM":  "Li Lu (Himalaya Capital)",
+}
+
+ARK_ETFS = ["ARKK", "ARKW", "ARKG", "ARKF", "ARKQ"]
+
+
+# ---------------------------------------------------------------------------
+# 1. Dataroma Scraper
+# ---------------------------------------------------------------------------
+
+class DataromaScraper:
+    """Scrapes superinvestor 13F holdings from Dataroma."""
+
+    BASE_URL = "https://www.dataroma.com/m/holdings.php?m={manager_code}"
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update(HEADERS)
+
+    def get_portfolio(self, manager_code: str) -> pd.DataFrame:
+        """
+        Fetch the current top holdings for a given manager.
+        """
+        url = self.BASE_URL.format(manager_code=manager_code)
+        print(f"  Fetching Dataroma → {manager_code} ...")
+
+        try:
+            resp = self.session.get(url, timeout=15)
+            resp.raise_for_status()
+        except requests.RequestException as e:
+            print(f"  ⚠ Request failed for {manager_code}: {e}")
+            return pd.DataFrame()
+
+        soup = BeautifulSoup(resp.text, "lxml")
+        table = soup.find("table", {"id": "grid"})
+        if table is None:
+            print(f"  ⚠ Holdings table not found for {manager_code}")
+            return pd.DataFrame()
+
+        # ---- Parse based on actual Dataroma HTML structure ----
+        # Each row looks like:
+        #   <td class="stock"><a href="/m/stock.php?sym=LBTYA">LBTYA<span> - Liberty Global</span></a></td>
+        #   <td>0.44</td>                    ← Portfolio %
+        #   <td class="red">Reduce 59%</td>  ← Recent Activity
+        #   <td>2,080,456</td>               ← Shares
+        #   <td>$11.14</td>                  ← Reported Price
+        #   <td>$23,176,000</td>             ← Value
+        #   <td class="gap"></td>            ← empty spacer
+        #   <td class="quote">$12.18</td>    ← Current Price
+        #   <td class="green2">9.34%</td>    ← Change %
+
+        rows = []
+        for tr in table.find("tbody").find_all("tr"):
+            # --- Get ticker and company name from the "stock" cell ---
+            stock_td = tr.find("td", class_="stock")
+            if not stock_td:
+                continue
+
+            link = stock_td.find("a")
+            if not link:
+                continue
+
+            # Ticker is the direct text of <a>, before the <span>
+            # e.g. <a>LBTYA<span> - Liberty Global Ltd</span></a>
+            span = link.find("span")
+            if span:
+                symbol = link.get_text(strip=True).replace(span.get_text(), "").strip()
+                stock_name = span.get_text(strip=True).lstrip("- ").strip()
+            else:
+                symbol = link.get_text(strip=True)
+                stock_name = symbol
+
+            # --- Get all other <td> cells (skip the stock cell) ---
+            all_tds = tr.find_all("td")
+            # Remove the stock cell, "hist" (sort icon ≡), and empty "gap" cells
+            skip_classes = {"stock", "hist", "gap"}
+            data_tds = [td for td in all_tds
+                        if not skip_classes.intersection(td.get("class") or [])]
+            cell_values = [td.get_text(strip=True) for td in data_tds]
+
+            if len(cell_values) >= 5:
+                rows.append({
+                    "Symbol":          symbol,
+                    "Stock":           stock_name,
+                    "Portfolio %":     cell_values[0],
+                    "Recent Activity": cell_values[1],
+                    "Shares":          cell_values[2],
+                    "Reported Price":  cell_values[3],
+                    "Value":           cell_values[4],
+                })
+
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            # Clean numeric columns
+            df["Portfolio %"] = pd.to_numeric(df["Portfolio %"], errors="coerce")
+            df["Value"] = pd.to_numeric(
+                df["Value"].str.replace(r"[$,]", "", regex=True), errors="coerce"
+            )
+            df["Shares"] = pd.to_numeric(
+                df["Shares"].str.replace(",", ""), errors="coerce"
+            )
+            # Format Portfolio % for display (e.g. 22.60 → "22.60%")
+            df["Portfolio %"] = df["Portfolio %"].apply(
+                lambda x: f"{x:.2f}%" if pd.notna(x) else "N/A"
+            )
+        return df
+
+    def get_all_portfolios(self) -> dict[str, pd.DataFrame]:
+        """Fetch holdings for every manager in DATAROMA_PORTFOLIOS."""
+        results = {}
+        for code, name in DATAROMA_PORTFOLIOS.items():
+            print(f"\n📊 {name}")
+            df = self.get_portfolio(code)
+            if not df.empty:
+                df.insert(0, "Manager", name)
+                results[code] = df
+                print(f"  ✓ {len(df)} holdings extracted")
+            time.sleep(1.5)  # be polite to the server
+        return results
+
+
+# ---------------------------------------------------------------------------
+# 2. ARK Invest Scraper
+# ---------------------------------------------------------------------------
+
+class ArkScraper:
+    """
+    Downloads ARK Invest's daily CSV trade data and current holdings.
+    ARK publishes holdings CSVs at a predictable URL pattern.
+    """
+
+    HOLDINGS_URL = (
+        "https://ark-funds.com/wp-content/uploads/funds-etf-csv/ARK_INNOVATION_ETF_{etf}_HOLDINGS.csv"
+    )
+    # Alternative: ARK's own API endpoint
+    ARK_API = "https://arkfunds.io/api/v2/etf/holdings?symbol={etf}"
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update(HEADERS)
+
+    def get_holdings_api(self, etf: str) -> pd.DataFrame:
+        """Fetch current holdings for an ARK ETF via the arkfunds.io API."""
+        url = self.ARK_API.format(etf=etf)
+        print(f"  Fetching ARK API → {etf} ...")
+
+        try:
+            resp = self.session.get(url, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, json.JSONDecodeError) as e:
+            print(f"  ⚠ ARK API request failed for {etf}: {e}")
+            return pd.DataFrame()
+
+        holdings = data.get("holdings", [])
+        if not holdings:
+            print(f"  ⚠ No holdings returned for {etf}")
+            return pd.DataFrame()
+
+        df = pd.DataFrame(holdings)
+        # Keep the most useful columns
+        keep = ["company", "ticker", "weight", "shares", "market_value"]
+        available = [c for c in keep if c in df.columns]
+        df = df[available].copy()
+        df.insert(0, "ETF", etf)
+        return df
+
+    def get_all_holdings(self) -> dict[str, pd.DataFrame]:
+        """Fetch holdings for every ARK ETF in ARK_ETFS."""
+        results = {}
+        for etf in ARK_ETFS:
+            print(f"\n🚀 ARK — {etf}")
+            df = self.get_holdings_api(etf)
+            if not df.empty:
+                results[etf] = df
+                print(f"  ✓ {len(df)} holdings extracted")
+            time.sleep(1)
+        return results
+
+
+# ---------------------------------------------------------------------------
+# 3. Data Aggregation & Analysis Helpers
+# ---------------------------------------------------------------------------
+
+def combine_dataroma(portfolios: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Stack all Dataroma portfolios into one DataFrame."""
+    if not portfolios:
+        return pd.DataFrame()
+    return pd.concat(portfolios.values(), ignore_index=True)
+
+
+def combine_ark(holdings: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Stack all ARK ETF holdings into one DataFrame."""
+    if not holdings:
+        return pd.DataFrame()
+    return pd.concat(holdings.values(), ignore_index=True)
+
+
+def top_conviction_picks(df: pd.DataFrame, n: int = 10) -> pd.DataFrame:
+    """
+    From a combined Dataroma DataFrame, find stocks that appear in
+    the most portfolios weighted by portfolio %.
+    """
+    if df.empty:
+        return df
+    # Convert Portfolio % back to numeric for aggregation
+    df = df.copy()
+    df["Weight"] = pd.to_numeric(
+        df["Portfolio %"].astype(str).str.replace("%", ""), errors="coerce"
+    )
+    agg = (
+        df.groupby("Symbol")
+        .agg(
+            Stock=("Stock", "first"),
+            Managers=("Manager", lambda x: ", ".join(x.unique())),
+            Appearances=("Manager", "nunique"),
+            Avg_Weight=("Weight", "mean"),
+            Total_Value=("Value", "sum"),
+        )
+        .sort_values(["Appearances", "Avg_Weight"], ascending=False)
+        .head(n)
+        .reset_index()
+    )
+    agg["Avg_Weight"] = agg["Avg_Weight"].apply(lambda x: f"{x:.2f}%")
+    return agg
+
+
+def save_results(df: pd.DataFrame, filename: str):
+    """Save a DataFrame to CSV."""
+    path = os.path.join("output", filename)
+    os.makedirs("output", exist_ok=True)
+    df.to_csv(path, index=False)
+    print(f"💾 Saved → {path}")
+
+
+# ---------------------------------------------------------------------------
+# 4. Main
+# ---------------------------------------------------------------------------
+
+def main():
+    print("=" * 60)
+    print("  SUPERINVESTOR PORTFOLIO EXTRACTOR")
+    print(f"  Run date: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    print("=" * 60)
+
+    # --- Dataroma ---
+    print("\n▸ DATAROMA SUPERINVESTORS")
+    print("-" * 40)
+    dr = DataromaScraper()
+    dr_portfolios = dr.get_all_portfolios()
+    dr_combined = combine_dataroma(dr_portfolios)
+
+    # --- Print each portfolio individually ---
+    for code, name in DATAROMA_PORTFOLIOS.items():
+        if code in dr_portfolios:
+            df = dr_portfolios[code]
+            print(f"\n{'=' * 60}")
+            print(f"  📋 {name} — FULL HOLDINGS")
+            print(f"  ({len(df)} positions)")
+            print(f"{'=' * 60}")
+            display_cols = ["Symbol", "Stock", "Portfolio %", "Recent Activity", "Value", "Shares", "Reported Price"]
+            available = [c for c in display_cols if c in df.columns]
+            print(df[available].to_string(index=False))
+            # Save individual portfolio CSV
+            safe_name = name.split("(")[0].strip().replace(" ", "_").lower()
+            save_results(df, f"{safe_name}_holdings.csv")
+
+    if not dr_combined.empty:
+        save_results(dr_combined, "dataroma_all_holdings.csv")
+
+        # Overlap analysis
+        conviction = top_conviction_picks(dr_combined)
+        save_results(conviction, "dataroma_top_conviction.csv")
+        print(f"\n{'=' * 60}")
+        print("  🏆 OVERLAP — Stocks held by multiple superinvestors")
+        print(f"{'=' * 60}")
+        print(conviction.to_string(index=False))
+
+    # --- ARK ---
+    print(f"\n\n{'=' * 60}")
+    print("  ▸ ARK INVEST ETFs")
+    print(f"{'=' * 60}")
+    ark = ArkScraper()
+    ark_holdings = ark.get_all_holdings()
+    ark_combined = combine_ark(ark_holdings)
+
+    # Print each ARK ETF individually
+    for etf in ARK_ETFS:
+        if etf in ark_holdings:
+            df = ark_holdings[etf]
+            print(f"\n{'=' * 60}")
+            print(f"  📋 ARK {etf} — FULL HOLDINGS")
+            print(f"  ({len(df)} positions)")
+            print(f"{'=' * 60}")
+            print(df.to_string(index=False))
+            save_results(df, f"ark_{etf.lower()}_holdings.csv")
+
+    if not ark_combined.empty:
+        save_results(ark_combined, "ark_all_holdings.csv")
+
+    print(f"\n{'=' * 60}")
+    print("  ✅ Done! Check the ./output/ folder for CSVs.")
+    print(f"{'=' * 60}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print(f"\n❌ Error: {e}")
+    finally:
+        input("\nPress Enter to exit...")
